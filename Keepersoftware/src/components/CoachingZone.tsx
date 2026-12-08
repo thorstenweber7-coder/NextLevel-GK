@@ -5,6 +5,7 @@ import { collection, getDocs, doc, setDoc, getDoc, updateDoc, increment, deleteD
 import { auth, db, firebaseConfig } from '../firebase';
 import { syncUserLevelTodos, syncAllUsersLevelTodos, fetchLevelTodos, saveLevelTodosConfig, updateAllExistingGoalsWhatsNextToTaktikanalyse, LEVEL_TITLES, sanitizeWhatsNextText } from '../utils/levelTodos';
 import { getGoalEvaluationStatus, calculateThreeWeeksFromNow } from '../utils/goalUtils';
+import { normalizeExercisesForComparison } from '../utils/workoutUtils';
 import { LEVEL_QUIZZES } from '../utils/levelQuizzes';
 import { UserProfile, Exercise, Workout, VideoScene, Competition, Goal, WorkoutLog, ChatMessage } from '../types';
 import { Settings, UserPlus, FileText, Dumbbell, Video, Swords, BookOpen, Target, Trash2, Check, Plus, Save, Edit2, AlertCircle, ChevronDown, ChevronUp, Trophy, Calendar, TrendingUp, Activity, History, Award, Lock, Brain, Shield, MessageSquare, Send, ChevronLeft, ListTodo, RefreshCw, X, CheckSquare, Sparkles, CalendarPlus, Clock, KeyRound, CheckCircle2 } from 'lucide-react';
@@ -304,12 +305,12 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
 
   // Generate 1-RM History chart data for an exercise and user
   const getChartDataForExerciseAndUser = (exerciseId: string, user: UserProfile) => {
-    const results: { date: string; max1RM: number }[] = [];
+    const results: { date: string; max1RM: number; workoutName: string }[] = [];
     
     // Filter and sort oldest first for chronological chart (left = oldest, right = newest)
     const userLogs = [...workoutLogs]
       .filter(log => log.userId === user.uid)
-      .sort((a, b) => parseLogDate(a.date) - parseLogDate(b.date));
+      .sort((a, b) => parseLogDate(a.completedAt || a.date) - parseLogDate(b.completedAt || b.date));
 
     userLogs.forEach(log => {
       const we = log.exercises?.find(e => e.exerciseId === exerciseId);
@@ -336,7 +337,8 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
         }
         results.push({
           date: formattedDate,
-          max1RM
+          max1RM,
+          workoutName: log.workoutName || 'Training'
         });
       }
     });
@@ -904,6 +906,7 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
   const [showAddPlan, setShowAddPlan] = useState(false);
   const [planName, setPlanName] = useState('');
   const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [originalPlanExercisesSnapshot, setOriginalPlanExercisesSnapshot] = useState<string>('');
   const [planAssignedUsers, setPlanAssignedUsers] = useState<string[]>([]);
   const [planCategory, setPlanCategory] = useState<'eigene' | 'spieler' | 'kraftsport' | 'andere'>('eigene');
   const [activeWorkoutCategoryTab, setActiveWorkoutCategoryTab] = useState<'eigene' | 'spieler' | 'kraftsport' | 'andere'>('eigene');
@@ -935,11 +938,17 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
       const isCurrentAdmin = currentUserProfile?.role === 'admin';
       const finalCategory = isCurrentAdmin ? planCategory : 'andere';
 
-      const dataToSave = {
+      const existingPlan = editingPlanId ? workouts.find(w => w.id === editingPlanId) : undefined;
+      const currentSnapshot = normalizeExercisesForComparison(planExercises);
+      const structureChanged = !editingPlanId || originalPlanExercisesSnapshot !== currentSnapshot;
+      const updatedAtValue = structureChanged ? new Date().toISOString() : existingPlan?.updatedAt;
+
+      const dataToSave: Omit<Workout, 'id'> = {
         name: planName,
         assignedUsers: planAssignedUsers,
         exercises: planExercises,
-        category: finalCategory
+        category: finalCategory,
+        ...(updatedAtValue ? { updatedAt: updatedAtValue } : {})
       };
 
       if (editingPlanId) {
@@ -954,6 +963,7 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
       setPlanName('');
       setPlanAssignedUsers([]);
       setPlanExercises([]);
+      setOriginalPlanExercisesSnapshot('');
       setPlanCategory('eigene');
       setShowAddPlan(false);
       loadAllData();
@@ -2904,6 +2914,7 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
                                               return (
                                                 <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-xl font-mono text-[11px] space-y-1">
                                                   <p className="text-slate-400 font-bold">{data.date}</p>
+                                                  {data.workoutName && <p className="text-slate-300 font-semibold text-[10px]">{data.workoutName}</p>}
                                                   <p className="text-amber-500 font-bold">1-Rep Max: {data.max1RM} kg</p>
                                                 </div>
                                               );
@@ -3509,6 +3520,7 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
                       setPlanName('');
                       setPlanAssignedUsers([]);
                       setPlanExercises([]);
+                      setOriginalPlanExercisesSnapshot('');
                     }
                     setShowAddPlan(!showAddPlan);
                   }}
@@ -3868,6 +3880,7 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
                           setPlanName('');
                           setPlanAssignedUsers([]);
                           setPlanExercises([]);
+                          setOriginalPlanExercisesSnapshot('');
                           setShowAddPlan(false);
                         }}
                         className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white font-bold rounded-xl cursor-pointer"
@@ -3955,10 +3968,12 @@ export default function CoachingZone({ currentUserProfile }: CoachingZoneProps) 
                       <div className="flex items-center gap-1.5">
                         <button
                           onClick={() => {
+                            const clonedExercises = JSON.parse(JSON.stringify(w.exercises || []));
                             setEditingPlanId(w.id);
                             setPlanName(w.name);
                             setPlanAssignedUsers(w.assignedUsers || []);
-                            setPlanExercises(w.exercises || []);
+                            setPlanExercises(clonedExercises);
+                            setOriginalPlanExercisesSnapshot(normalizeExercisesForComparison(clonedExercises));
                             setPlanCategory(w.category || 'andere');
                             setShowAddPlan(true);
                             alert('Trainingsplan geladen! Bitte bearbeite den Plan oben.');

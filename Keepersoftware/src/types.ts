@@ -68,12 +68,14 @@ export interface Workout {
   exercises: WorkoutExerciseRef[];
   assignedUsers: string[]; // list of user uids
   category?: 'eigene' | 'spieler' | 'kraftsport' | 'andere';
+  updatedAt?: string; // ISO timestamp when exercises/sets/reps/order were updated
 }
 
 export interface WorkoutLogSet {
   type: 'warmup' | 'regular';
   weight: number;
   reps: number;
+  repsRight?: number;
   isBest?: boolean;
 }
 
@@ -89,6 +91,7 @@ export interface WorkoutLog {
   workoutId: string;
   workoutName: string;
   date: string;
+  completedAt?: string; // ISO timestamp when session was saved
   startTime?: string;
   duration: number; // in minutes
   exercises: WorkoutLogExercise[];

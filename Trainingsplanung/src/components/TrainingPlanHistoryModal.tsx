@@ -18,14 +18,22 @@ import {
   Loader2,
   Archive,
   ArrowLeft,
-  PlayCircle
+  PlayCircle,
+  Share2
 } from 'lucide-react';
+import { DEFAULT_TRAINING_STRUCTURE } from '../types';
 import type { TrainingPlan, Exercise, TrainingGroup, TrainingStructure, PlayerMatchPlaytime, MesoPlan, PlayerAbsence } from '../types';
 import { deletePlanFromFirestore } from '../firebase/firestoreService';
 import { useAuth } from '../context/AuthContext';
 import { SessionDebriefModal } from './SessionDebriefModal';
 import { LiveSessionModal } from './LiveSessionModal';
-import { generateTrainingPlanHistoryPDF } from '../utils/pdfExport';
+import {
+  generateTrainingPlanHistoryPDF,
+  generateTrainingPlanPDF,
+  generateCompactTrainingPlanPDF,
+  getTrainingPlanPDFBlob
+} from '../utils/pdfExport';
+import { resolveGroupRtpPlayers } from '../utils/rtpHelper';
 import { cn } from '../utils/cn';
 
 interface TrainingPlanHistoryModalProps {
@@ -63,7 +71,110 @@ export const TrainingPlanHistoryModal: React.FC<TrainingPlanHistoryModalProps> =
   const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [debriefingPlan, setDebriefingPlan] = useState<TrainingPlan | null>(null);
   const [liveSessionPlan, setLiveSessionPlan] = useState<TrainingPlan | null>(null);
+  const [pdfExportPlan, setPdfExportPlan] = useState<TrainingPlan | null>(null);
+  const [isExportingSinglePdf, setIsExportingSinglePdf] = useState<'full' | 'compact' | 'share_full' | 'share_compact' | null>(null);
   const [isExportingHistory, setIsExportingHistory] = useState(false);
+
+  const handleExportSinglePlanPdf = async (plan: TrainingPlan, action: 'full' | 'compact' | 'share_full' | 'share_compact') => {
+    setIsExportingSinglePdf(action);
+    try {
+      const phaseExercises = plan.phaseExercises || plan.phases || {};
+      const baseStructure =
+        structures.find(s => s.id === plan.structureId) ||
+        structures.find(s => s.isFavorite) ||
+        DEFAULT_TRAINING_STRUCTURE;
+
+      // Ensure any phase keys stored on the plan that aren't in baseStructure are still exported
+      const knownPhaseIds = new Set((baseStructure.phases || []).map(p => p.id));
+      const extraPhases = Object.keys(phaseExercises)
+        .filter(pid => !knownPhaseIds.has(pid) && Array.isArray(phaseExercises[pid]) && phaseExercises[pid].length > 0)
+        .map(pid => ({
+          id: pid,
+          name: pid,
+          category: 'Alle' as const,
+          isCustom: true
+        }));
+      const effectiveStructure: TrainingStructure = extraPhases.length > 0
+        ? { ...baseStructure, phases: [...(baseStructure.phases || []), ...extraPhases] }
+        : baseStructure;
+
+      const planDateStr = (plan.date || plan.planDate || new Date().toISOString().substring(0, 10)).trim();
+      const matchedGroup = groups.find(
+        g => (plan.groupId && g.id === plan.groupId) ||
+          (plan.targetGroup && g.name.trim().toLowerCase() === plan.targetGroup.trim().toLowerCase())
+      );
+      const rtpPlayers = matchedGroup
+        ? resolveGroupRtpPlayers(matchedGroup.players || [], absences || [], planDateStr.split(' ')[0])
+        : [];
+
+      const exportData = {
+        title: (plan.title || plan.planTitle || 'Torwart-Trainingseinheit').trim(),
+        planDate: planDateStr,
+        trainerName: (plan.trainerName || plan.authorName || plan.createdByName || 'Torwarttrainer').trim(),
+        targetGroup: (plan.targetGroup || matchedGroup?.name || 'nicht zugeordnet').trim(),
+        availableKeepers: plan.availableKeepers || 3,
+        structure: effectiveStructure,
+        phaseExercises,
+        customPlanExercises: plan.customPlanExercises || {},
+        exerciseMap,
+        pitchSurface: (plan.pitchSurface as any) || 'natural_grass',
+        importantNotes: plan.importantNotes || '',
+        hasVideoAnalysis: Boolean(plan.hasVideoAnalysis),
+        videoAnalysisNotes: plan.videoAnalysisNotes || '',
+        clubName: currentClub?.name || clubName || 'NextLevel Goalkeeping Academy',
+        clubLogoUrl: currentClub?.logoUrl,
+        rtpPlayers
+      };
+
+      if (action === 'compact') {
+        await generateCompactTrainingPlanPDF(exportData);
+        setFeedbackMsg({ type: 'success', text: 'Kompaktes PDF (1 Seite A4) erfolgreich heruntergeladen!' });
+      } else if (action === 'full') {
+        await generateTrainingPlanPDF(exportData);
+        setFeedbackMsg({ type: 'success', text: 'Ausführliches PDF erfolgreich heruntergeladen!' });
+      } else {
+        const isCompact = action === 'share_compact';
+        const totalMins = plan.totalMinutes || plan.totalDuration || 60;
+        const summaryText = `⚽ Torwart-Trainingsplan: ${exportData.title}\n📅 Datum: ${exportData.planDate}\n👤 Trainer: ${exportData.trainerName}\n🧤 Trainingsgruppe: ${exportData.targetGroup}\n🧤 Torhüter: ${exportData.availableKeepers} TW | ⏱️ Dauer: ${totalMins} Min.\n\n🚀 ${exportData.clubName}`;
+
+        if (typeof navigator !== 'undefined' && navigator.share) {
+          try {
+            const res = await getTrainingPlanPDFBlob(exportData, isCompact);
+            const file = new File([res.blob], res.filename, { type: 'application/pdf' });
+            if (navigator.canShare && navigator.canShare({ files: [file] })) {
+              await navigator.share({ title: exportData.title, text: summaryText, files: [file] });
+              setFeedbackMsg({ type: 'success', text: `${isCompact ? 'Kompaktes' : 'Ausführliches'} PDF erfolgreich geteilt!` });
+            } else {
+              if (isCompact) await generateCompactTrainingPlanPDF(exportData);
+              else await generateTrainingPlanPDF(exportData);
+              setFeedbackMsg({ type: 'success', text: 'Direktes Teilen nicht unterstützt – PDF wurde stattdessen heruntergeladen.' });
+            }
+          } catch (shareErr: any) {
+            if (shareErr?.name !== 'AbortError') {
+              if (isCompact) await generateCompactTrainingPlanPDF(exportData);
+              else await generateTrainingPlanPDF(exportData);
+              setFeedbackMsg({ type: 'success', text: 'PDF wurde heruntergeladen (Teilen abgebrochen oder nicht verfügbar).' });
+            }
+          }
+        } else {
+          if (isCompact) await generateCompactTrainingPlanPDF(exportData);
+          else await generateTrainingPlanPDF(exportData);
+          setFeedbackMsg({ type: 'success', text: 'Browser unterstützt kein direktes Teilen – PDF wurde heruntergeladen.' });
+        }
+      }
+      setPdfExportPlan(null);
+      setTimeout(() => setFeedbackMsg(null), 3500);
+    } catch (err: any) {
+      console.error('Error exporting single plan PDF from history:', err);
+      setFeedbackMsg({
+        type: 'error',
+        text: `Fehler beim PDF-Export: ${err?.message || 'Bitte erneut versuchen.'}`
+      });
+      setTimeout(() => setFeedbackMsg(null), 4500);
+    } finally {
+      setIsExportingSinglePdf(null);
+    }
+  };
 
   // 150ms debounce for search query
   useEffect(() => {
@@ -550,6 +661,16 @@ export const TrainingPlanHistoryModal: React.FC<TrainingPlanHistoryModalProps> =
 
                     <button
                       type="button"
+                      onClick={() => setPdfExportPlan(plan)}
+                      className="px-3.5 py-2 rounded-xl text-xs font-bold text-sky-200 bg-sky-950/60 hover:bg-sky-900/80 hover:text-white border border-sky-700/60 transition flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+                      title="Diese Einheit als ausführliches oder kompaktes PDF herunterladen"
+                    >
+                      <FileDown className="w-4 h-4 text-sky-400" />
+                      <span>PDF-Export</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => setDebriefingPlan(plan)}
                       className={cn(
                         "px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border shadow-sm active:scale-95 cursor-pointer",
@@ -637,6 +758,132 @@ export const TrainingPlanHistoryModal: React.FC<TrainingPlanHistoryModalProps> =
         </div>
 
       </div>
+
+      {/* Single Plan PDF-Export Choice Modal (Ausführlich & Kompakt) */}
+      {pdfExportPlan && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          onClick={() => !isExportingSinglePdf && setPdfExportPlan(null)}
+        >
+          <div
+            className="bg-slate-900 border border-slate-700 rounded-3xl w-full max-w-md p-5 sm:p-6 shadow-2xl space-y-4"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 flex-shrink-0">
+                  <FileDown className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-base font-extrabold text-white truncate">
+                    PDF-Export wählen
+                  </h3>
+                  <p className="text-xs text-slate-400 truncate">
+                    {pdfExportPlan.date || pdfExportPlan.planDate || 'Kein Datum'} · {pdfExportPlan.title || pdfExportPlan.planTitle || 'Trainingseinheit'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(isExportingSinglePdf)}
+                onClick={() => setPdfExportPlan(null)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="flex items-stretch gap-2">
+                <button
+                  type="button"
+                  disabled={Boolean(isExportingSinglePdf)}
+                  onClick={() => handleExportSinglePlanPdf(pdfExportPlan, 'full')}
+                  className="flex-1 p-3.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-left transition shadow-lg shadow-emerald-950/50 flex items-center justify-between gap-3 cursor-pointer disabled:opacity-50"
+                >
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-extrabold flex items-center gap-2">
+                      <FileText className="w-4 h-4" />
+                      <span>Ausführliches PDF</span>
+                    </div>
+                    <p className="text-[11px] text-emerald-100/90">
+                      Große Taktikgrafiken, Ablauf, Coaching Points &amp; Material
+                    </p>
+                  </div>
+                  {isExportingSinglePdf === 'full' ? (
+                    <Loader2 className="w-5 h-5 animate-spin flex-shrink-0" />
+                  ) : (
+                    <FileDown className="w-5 h-5 flex-shrink-0" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(isExportingSinglePdf)}
+                  onClick={() => handleExportSinglePlanPdf(pdfExportPlan, 'share_full')}
+                  className="px-3.5 rounded-2xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/50 text-emerald-200 hover:text-white transition flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-50 flex-shrink-0"
+                  title="Ausführliches PDF direkt teilen (z. B. WhatsApp, Mail, AirDrop)"
+                >
+                  {isExportingSinglePdf === 'share_full' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Share2 className="w-4 h-4" />
+                  )}
+                  <span className="text-[10px] font-bold">Teilen</span>
+                </button>
+              </div>
+
+              <div className="flex items-stretch gap-2">
+                <button
+                  type="button"
+                  disabled={Boolean(isExportingSinglePdf)}
+                  onClick={() => handleExportSinglePlanPdf(pdfExportPlan, 'compact')}
+                  className="flex-1 p-3.5 rounded-2xl bg-slate-950 hover:bg-slate-800 border border-slate-700 hover:border-sky-500/60 text-white text-left transition flex items-center justify-between gap-3 cursor-pointer disabled:opacity-50"
+                >
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-extrabold text-sky-300 flex items-center gap-2">
+                      <FileDown className="w-4 h-4 text-sky-400" />
+                      <span>Kompaktes PDF (1 Seite A4)</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Klemmbrett-Format für den Trainingsplatz auf einer Seite
+                    </p>
+                  </div>
+                  {isExportingSinglePdf === 'compact' ? (
+                    <Loader2 className="w-5 h-5 text-sky-400 animate-spin flex-shrink-0" />
+                  ) : (
+                    <FileDown className="w-5 h-5 text-sky-400 flex-shrink-0" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(isExportingSinglePdf)}
+                  onClick={() => handleExportSinglePlanPdf(pdfExportPlan, 'share_compact')}
+                  className="px-3.5 rounded-2xl bg-sky-950/70 hover:bg-sky-900 border border-sky-600/50 text-sky-200 hover:text-white transition flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-50 flex-shrink-0"
+                  title="Kompaktes PDF (1 Seite A4) direkt teilen (z. B. WhatsApp, Mail, AirDrop)"
+                >
+                  {isExportingSinglePdf === 'share_compact' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Share2 className="w-4 h-4" />
+                  )}
+                  <span className="text-[10px] font-bold">Teilen</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                disabled={Boolean(isExportingSinglePdf)}
+                onClick={() => setPdfExportPlan(null)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 transition cursor-pointer disabled:opacity-40"
+              >
+                Abbrechen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Session Debriefing Modal */}
       {debriefingPlan && (

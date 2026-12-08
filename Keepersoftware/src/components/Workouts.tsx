@@ -5,6 +5,16 @@ import { UserProfile, Workout, Exercise, WorkoutLog, WorkoutLogExercise, Workout
 import { Play, Calendar, ClipboardList, Dumbbell, Clock, Plus, Trash2, Check, Star, ArrowLeft, Video, Save, ChevronDown, ChevronUp, Timer, Sparkles, ChevronLeft, ChevronRight, AlertCircle, ExternalLink } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { resolveVideoInfo } from '../utils/videoUtils';
+import {
+  calculate1RepMax as calc1RM,
+  getDisplayWeightForExercise,
+  calculateWeightForTarget1RM,
+  sortWorkoutLogsNewestFirst,
+  isPlanUpdatedSinceLog,
+  getMax1RMFromLoggedExercise,
+  findLastLogForExercise,
+  computeInitialSetsForExercise
+} from '../utils/workoutUtils';
 
 
 // Custom Inline SVG Icons representing strength training movements
@@ -434,8 +444,8 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
             logsList.push(log);
           }
         });
-        // Sort logs newest first
-        setWorkoutLogs(logsList.sort((a, b) => b.date.localeCompare(a.date)));
+        // Sort logs newest first (using completedAt timestamp when available)
+        setWorkoutLogs(sortWorkoutLogsNewestFirst(logsList));
 
         // Load personal bests
         const pbSnap = await getDocs(collection(db, `users/${currentUid}/personal_bests`));
@@ -561,47 +571,30 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
         console.error('Error fetching exercise note:', err);
       }
 
-      // Search for the last time this user completed this exercise in their workout logs
-      const lastLogForExercise = workoutLogs.find(log => 
-        log.exercises?.some(ex => ex.exerciseId === we.exerciseId)
+      const bodyweight = getUserBodyweight();
+      const initializedSets = computeInitialSetsForExercise(
+        workout,
+        exercise,
+        we.sets,
+        workoutLogs,
+        bodyweight
       );
-      const matchingEx = lastLogForExercise 
-        ? lastLogForExercise.exercises.find(ex => ex.exerciseId === we.exerciseId) 
-        : null;
 
-      const sets = we.sets.map((s, idx) => {
-        let weight = s.type === 'warmup' ? 10 : 25; // default starting weight
-        let reps = s.reps || s.targetReps || 8; // default starting reps
-        
-        if (matchingEx && matchingEx.sets) {
-          // Find matching index set from previous workout, or matching type, or last set
-          const prevSet = matchingEx.sets[idx] 
-            || matchingEx.sets.find(ps => ps.type === s.type) 
-            || matchingEx.sets[matchingEx.sets.length - 1];
-          if (prevSet) {
-            weight = prevSet.weight;
-            if (typeof prevSet.reps === 'number') {
-              reps = prevSet.reps;
-            }
-          }
-        }
-
-        return {
-          type: s.type,
-          weight,
-          reps,
-          repsRight: reps,
-          completed: false,
-          completedLeft: false,
-          completedRight: false,
-          timerRunning: false,
-          timerValue: 0, // pause timer starts at 0 and tracks elapsed time
-          timerRunningLeft: false,
-          timerValueLeft: 0,
-          timerRunningRight: false,
-          timerValueRight: 0
-        };
-      });
+      const sets = initializedSets.map((initSet) => ({
+        type: initSet.type,
+        weight: initSet.weight,
+        reps: initSet.reps,
+        repsRight: initSet.repsRight,
+        completed: false,
+        completedLeft: false,
+        completedRight: false,
+        timerRunning: false,
+        timerValue: 0, // pause timer starts at 0 and tracks elapsed time
+        timerRunningLeft: false,
+        timerValueLeft: 0,
+        timerRunningRight: false,
+        timerValueRight: 0
+      }));
 
       initialSession[we.exerciseId] = {
         notes: savedNoteText,
@@ -754,8 +747,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
 
   // Calculate 1-Rep Max (Brzycki-Formula)
   const calculate1RepMax = (weight: number, reps: number) => {
-    if (reps <= 1) return weight;
-    return Math.round(weight / (1.0278 - (0.0278 * reps)));
+    return calc1RM(weight, reps);
   };
 
   // Get active user's bodyweight
@@ -768,13 +760,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
 
   // Get calculated display weight based on property config
   const getDisplayWeight = (exercise: Exercise, enteredWeight: number) => {
-    const uWeight = getUserBodyweight();
-    if (exercise.bodyweightMoved) {
-      return enteredWeight + uWeight;
-    } else if (exercise.bodyweightPartiallyMoved) {
-      return Math.max(0, uWeight - enteredWeight);
-    }
-    return enteredWeight;
+    return getDisplayWeightForExercise(exercise, enteredWeight, getUserBodyweight());
   };
 
   // Finish Workout
@@ -845,6 +831,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
             type: set.type,
             weight: set.weight, // original entered weight is stored
             reps: set.reps,
+            ...(exercise.unilateral && set.repsRight !== undefined ? { repsRight: set.repsRight } : {}),
             isBest
           });
         } else {
@@ -852,7 +839,8 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
           loggedSets.push({
             type: set.type,
             weight: set.weight,
-            reps: set.reps
+            reps: set.reps,
+            ...(exercise.unilateral && set.repsRight !== undefined ? { repsRight: set.repsRight } : {})
           });
         }
       });
@@ -864,7 +852,8 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
       });
     }
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.split('T')[0];
 
     // Build final log object
     const currentUid = auth.currentUser?.uid || userProfile?.uid;
@@ -873,6 +862,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
       workoutId: activeWorkout.id,
       workoutName: activeWorkout.name,
       date: todayStr,
+      completedAt: nowIso,
       duration: Math.max(1, Math.round(duration / 60)), // duration in minutes
       exercises: loggedExercises,
       totalVolume
@@ -937,10 +927,10 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
     }
   };
 
-  // Generate 1-RM History chart data for an exercise
+  // Generate 1-RM History chart data for an exercise (across all training plans)
   const getChartDataForExercise = (exerciseId: string) => {
     // Filter and collect 1RM of this exercise chronologically
-    const results: { date: string; max1RM: number }[] = [];
+    const results: { date: string; max1RM: number; workoutName: string }[] = [];
     
     // Sort logs oldest first for chronological chart
     const chronLogs = [...workoutLogs].reverse();
@@ -954,7 +944,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
       // Compute max 1RM achieved in this log for this exercise
       let max1RM = 0;
       we.sets.forEach(set => {
-        if (set.type === 'regular') {
+        if (set.type === 'regular' || !set.type) {
           const finalWeight = exercise ? getDisplayWeight(exercise, set.weight) : set.weight;
           const set1RM = calculate1RepMax(finalWeight, set.reps);
           if (set1RM > max1RM) {
@@ -966,7 +956,8 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
       if (max1RM > 0) {
         results.push({
           date: log.date.split('-').reverse().slice(0, 2).join('.'), // Format DD.MM
-          max1RM
+          max1RM,
+          workoutName: log.workoutName || 'Training'
         });
       }
     });
@@ -1486,31 +1477,27 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                         </span>
                       </div>
 
-                      {/* Last Training Performance Stats (Oben) */}
+                      {/* Last Training Performance Stats (Plan-specific) */}
                       {(() => {
-                        const lastLogForEx = workoutLogs.find(log => 
-                          log.exercises?.some(ex => ex.exerciseId === we.exerciseId)
-                        );
+                        const lastLogForEx = findLastLogForExercise(workoutLogs, we.exerciseId, activeWorkout.id);
                         const lastMatchingEx = lastLogForEx 
                           ? lastLogForEx.exercises.find(ex => ex.exerciseId === we.exerciseId) 
                           : null;
 
-                        if (!lastMatchingEx) {
+                        if (!lastLogForEx || !lastMatchingEx) {
                           return (
                             <div className="p-3 bg-slate-900/40 border border-slate-800/60 rounded-xl text-center text-[11px] font-mono text-slate-500">
-                              ℹ️ Kein vorheriges Training für diese Übung gefunden.
+                              ℹ️ Kein vorheriges Training für diese Übung in diesem Trainingsplan gefunden.
                             </div>
                           );
                         }
 
                         let lastMaxWeight = 0;
-                        let lastMax1RM = 0;
                         lastMatchingEx.sets.forEach(s => {
                           const displayWeight = getDisplayWeight(exercise, s.weight);
                           if (displayWeight > lastMaxWeight) lastMaxWeight = displayWeight;
-                          const oneRM = calculate1RepMax(displayWeight, s.reps);
-                          if (oneRM > lastMax1RM) lastMax1RM = oneRM;
                         });
+                        const lastMax1RM = getMax1RMFromLoggedExercise(lastMatchingEx, exercise, getUserBodyweight());
 
                         return (
                           <div className="bg-gradient-to-r from-amber-500/5 to-slate-900 border border-amber-500/10 p-3.5 rounded-xl space-y-2">
@@ -1751,7 +1738,6 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                           <div className="relative flex items-center justify-center">
                                             <button
                                               onClick={() => {
-                                                if (isWarmup) return;
                                                 setSessionData(prev => {
                                                   if (!prev[we.exerciseId]) return prev;
                                                   const copy = { ...prev };
@@ -1761,19 +1747,15 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                   return copy;
                                                 });
                                               }}
-                                              disabled={isWarmup}
-                                              className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 disabled:hover:bg-slate-950 rounded text-slate-400 disabled:text-slate-600 font-bold flex items-center justify-center border border-slate-800 disabled:border-slate-900 cursor-pointer disabled:cursor-not-allowed text-xs"
+                                              className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 rounded text-slate-400 font-bold flex items-center justify-center border border-slate-800 cursor-pointer text-xs"
                                             >
                                               -
                                             </button>
                                           </div>
                                           <input
                                             type="number"
-                                            value={set.reps}
-                                            disabled={isWarmup}
-                                            readOnly={isWarmup}
+                                            value={set.reps === 0 ? '' : set.reps}
                                             onChange={(e) => {
-                                              if (isWarmup) return;
                                               const val = parseInt(e.target.value) || 0;
                                               setSessionData(prev => {
                                                 if (!prev[we.exerciseId]) return prev;
@@ -1784,11 +1766,10 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                 return copy;
                                               });
                                             }}
-                                            className="w-9 h-7 sm:w-11 sm:h-8 bg-slate-950 disabled:bg-slate-950/40 border border-slate-800 disabled:border-slate-900 rounded py-0 text-center font-mono font-bold text-white disabled:text-slate-500 text-xs sm:text-sm focus:outline-none disabled:cursor-not-allowed"
+                                            className="w-9 h-7 sm:w-11 sm:h-8 bg-slate-950 border border-slate-800 rounded py-0 text-center font-mono font-bold text-white text-xs sm:text-sm focus:outline-none"
                                           />
                                           <button
                                             onClick={() => {
-                                              if (isWarmup) return;
                                               setSessionData(prev => {
                                                 if (!prev[we.exerciseId]) return prev;
                                                 const copy = { ...prev };
@@ -1798,8 +1779,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                 return copy;
                                               });
                                             }}
-                                            disabled={isWarmup}
-                                            className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 disabled:hover:bg-slate-950 rounded text-slate-400 disabled:text-slate-600 font-bold flex items-center justify-center border border-slate-800 disabled:border-slate-900 cursor-pointer disabled:cursor-not-allowed text-xs"
+                                            className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 rounded text-slate-400 font-bold flex items-center justify-center border border-slate-800 cursor-pointer text-xs"
                                           >
                                             +
                                           </button>
@@ -1813,7 +1793,6 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                           <div className="relative flex items-center justify-center">
                                             <button
                                               onClick={() => {
-                                                if (isWarmup) return;
                                                 setSessionData(prev => {
                                                   if (!prev[we.exerciseId]) return prev;
                                                   const copy = { ...prev };
@@ -1823,19 +1802,15 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                   return copy;
                                                 });
                                               }}
-                                              disabled={isWarmup}
-                                              className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 disabled:hover:bg-slate-950 rounded text-slate-400 disabled:text-slate-600 font-bold flex items-center justify-center border border-slate-800 disabled:border-slate-900 cursor-pointer disabled:cursor-not-allowed text-xs"
+                                              className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 rounded text-slate-400 font-bold flex items-center justify-center border border-slate-800 cursor-pointer text-xs"
                                             >
                                               -
                                             </button>
                                           </div>
                                           <input
                                             type="number"
-                                            value={set.repsRight !== undefined ? set.repsRight : set.reps}
-                                            disabled={isWarmup}
-                                            readOnly={isWarmup}
+                                            value={(set.repsRight !== undefined ? set.repsRight : set.reps) === 0 ? '' : (set.repsRight !== undefined ? set.repsRight : set.reps)}
                                             onChange={(e) => {
-                                              if (isWarmup) return;
                                               const val = parseInt(e.target.value) || 0;
                                               setSessionData(prev => {
                                                 if (!prev[we.exerciseId]) return prev;
@@ -1846,11 +1821,10 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                 return copy;
                                               });
                                             }}
-                                            className="w-9 h-7 sm:w-11 sm:h-8 bg-slate-950 disabled:bg-slate-950/40 border border-slate-800 disabled:border-slate-900 rounded py-0 text-center font-mono font-bold text-white disabled:text-slate-500 text-xs sm:text-sm focus:outline-none disabled:cursor-not-allowed"
+                                            className="w-9 h-7 sm:w-11 sm:h-8 bg-slate-950 border border-slate-800 rounded py-0 text-center font-mono font-bold text-white text-xs sm:text-sm focus:outline-none"
                                           />
                                           <button
                                             onClick={() => {
-                                              if (isWarmup) return;
                                               setSessionData(prev => {
                                                 if (!prev[we.exerciseId]) return prev;
                                                 const copy = { ...prev };
@@ -1860,8 +1834,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                                 return copy;
                                               });
                                             }}
-                                            disabled={isWarmup}
-                                            className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 disabled:hover:bg-slate-950 rounded text-slate-400 disabled:text-slate-600 font-bold flex items-center justify-center border border-slate-800 disabled:border-slate-900 cursor-pointer disabled:cursor-not-allowed text-xs"
+                                            className="w-7 h-7 sm:w-8 sm:h-8 bg-slate-950 hover:bg-slate-800 rounded text-slate-400 font-bold flex items-center justify-center border border-slate-800 cursor-pointer text-xs"
                                           >
                                             +
                                           </button>
@@ -2006,6 +1979,7 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                                       return (
                                         <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-xl font-mono text-[11px] space-y-1">
                                           <p className="text-slate-400 font-bold">{data.unitLabel} ({data.date})</p>
+                                          {data.workoutName && <p className="text-slate-300 font-semibold text-[10px]">{data.workoutName}</p>}
                                           <p className="text-amber-500 font-bold">1-Rep Max: {data.max1RM} kg</p>
                                         </div>
                                       );
@@ -2032,33 +2006,58 @@ export default function Workouts({ userProfile, onUpdatePoints, onWorkoutActiveC
                               const copy = { ...prev };
                               const ex = { ...copy[we.exerciseId] };
                               const currentSets = [...ex.sets];
-                              const nextIdx = currentSets.length;
+                              const nextRegularIdx = currentSets.filter(s => s.type === 'regular').length;
                               
-                              // Check if there's a previous training log's set at this index
-                              const lastLogForEx = workoutLogs.find(log => 
-                                log.exercises?.some(el => el.exerciseId === we.exerciseId)
-                              );
+                              // Check if there's a previous training log for THIS workout plan
+                              const lastLogForEx = findLastLogForExercise(workoutLogs, we.exerciseId, activeWorkout.id);
+                              const planUpdated = isPlanUpdatedSinceLog(activeWorkout, lastLogForEx);
                               const matchingEx = lastLogForEx 
                                 ? lastLogForEx.exercises.find(el => el.exerciseId === we.exerciseId) 
                                 : null;
+                              const prevRegularSets = matchingEx
+                                ? matchingEx.sets.filter(ps => ps.type === 'regular' || !ps.type)
+                                : [];
                                 
                               let weight = 25;
                               let reps = 8;
+                              let repsRight = 8;
                               
-                              if (matchingEx && matchingEx.sets && matchingEx.sets[nextIdx]) {
-                                weight = matchingEx.sets[nextIdx].weight;
-                                reps = matchingEx.sets[nextIdx].reps;
-                              } else if (currentSets.length > 0) {
-                                // Fallback to last set in active session
-                                weight = currentSets[currentSets.length - 1].weight;
-                                reps = currentSets[currentSets.length - 1].reps;
+                              if (!planUpdated && prevRegularSets[nextRegularIdx]) {
+                                weight = prevRegularSets[nextRegularIdx].weight;
+                                reps = prevRegularSets[nextRegularIdx].reps;
+                                repsRight = prevRegularSets[nextRegularIdx].repsRight ?? reps;
+                              } else {
+                                const lastRegularInSession = [...currentSets].reverse().find(s => s.type === 'regular');
+                                if (lastRegularInSession) {
+                                  weight = lastRegularInSession.weight;
+                                  reps = lastRegularInSession.reps;
+                                  repsRight = lastRegularInSession.repsRight ?? reps;
+                                } else {
+                                  const planRegularDefs = we.sets.filter(sd => sd.type === 'regular');
+                                  const targetDef = planRegularDefs[nextRegularIdx] || planRegularDefs[planRegularDefs.length - 1];
+                                  reps = targetDef ? (targetDef.targetReps || targetDef.reps || 8) : 8;
+                                  repsRight = reps;
+
+                                  const bw = getUserBodyweight();
+                                  const log1RM =
+                                    findLastLogForExercise(workoutLogs, we.exerciseId, activeWorkout.id, { exercise, bodyweight: bw }) ||
+                                    findLastLogForExercise(workoutLogs, we.exerciseId, undefined, { exercise, bodyweight: bw });
+                                  const max1RM = log1RM
+                                    ? getMax1RMFromLoggedExercise(
+                                        log1RM.exercises.find(el => el.exerciseId === we.exerciseId),
+                                        exercise,
+                                        bw
+                                      )
+                                    : 0;
+                                  weight = max1RM > 0 ? calculateWeightForTarget1RM(max1RM, reps, exercise, bw) : 25;
+                                }
                               }
                               
                               currentSets.push({
                                 type: 'regular',
                                 weight,
                                 reps,
-                                repsRight: reps,
+                                repsRight,
                                 completed: false,
                                 completedLeft: false,
                                 completedRight: false,
